@@ -42,23 +42,28 @@ def _touch_health():
         pass
 
 
+_phrases_cache = None
+
 def load_phrases():
-    global _phrases_mtime
+    global _phrases_mtime, _phrases_cache
     try:
         m = os.path.getmtime(PHRASES_FILE)
-        if m == _phrases_mtime:
-            return None
+        if m == _phrases_mtime and _phrases_cache is not None:
+            return _phrases_cache
         _phrases_mtime = m
         with open(PHRASES_FILE, encoding='utf-8') as f:
             phrases = [line.strip() for line in f if line.strip()]
-        return phrases or ['shpateil.fun']
+        if phrases:
+            _phrases_cache = phrases
+            return phrases
+        return _phrases_cache or ['shpateil.fun']
     except OSError as e:
         log.warning('фразы не читаются: %s', e)
-        return None
+        return _phrases_cache
 
 
 def build_about(idx, total, phrase):
-    about = f'{idx + 1}/{total} {phrase} | shpateil.fun'
+    about = f'{idx + 1}/{total} {phrase}'
     return about[:BIO_LIMIT]
 
 
