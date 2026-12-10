@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 # ротатор био + вечный онлайн, быстро но без флуда
 import asyncio
+import fcntl
 import logging
 import os
 import random
+import sys
 import time
 from pathlib import Path
 
 from telethon import TelegramClient
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateStatusRequest
-from telethon.errors import FloodWaitError, PersistentTimestampOutdatedError
+from telethon.errors import (
+    FloodWaitError, PersistentTimestampOutdatedError,
+    AuthKeyDuplicatedError, AuthKeyUnregisteredError,
+)
 
 # тихо, иначе срет got difference по каждому каналу
 logging.basicConfig(level=logging.WARNING, format='%(asctime)s %(message)s', datefmt='%H:%M:%S')
@@ -17,7 +22,7 @@ logging.getLogger('telethon').setLevel(logging.WARNING)
 log = logging.getLogger('rotator')
 log.setLevel(logging.INFO)
 
-SESSION = os.environ.get('TG_SESSION', 'session.session')
+SESSION = os.path.abspath(os.environ.get('TG_SESSION', 'session.session'))
 PHRASES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'phrases.txt')
 MIN_DELAY = int(os.environ.get('MIN_DELAY', '5'))
 MAX_DELAY = int(os.environ.get('MAX_DELAY', '15'))
@@ -27,8 +32,11 @@ REQUEST_TIMEOUT = 15
 BIO_LIMIT = 70
 MAX_FAILS = 3
 ONLINE_INTERVAL = int(os.environ.get('ONLINE_INTERVAL', '180'))
-HEALTH_FILE = Path('/tmp/rotator_healthy')
+HEALTH_FILE = Path('/run/rotator_healthy')
 IDX_FILE = Path(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.idx'))
+
+# ключ отозван телегой: код не поможет, нужен свежий логин, долбить сервер смысла нет
+FATAL_ERRORS = (AuthKeyDuplicatedError, AuthKeyUnregisteredError)
 
 _phrases_mtime = 0
 _crash_count = 0
@@ -68,7 +76,7 @@ def build_about(idx, total, phrase):
 
 
 async def online_keeper(client):
-    # вечный онлайн: дергаем статус каждые 3 мин
+    # вечный онлайн: дергаем статус каждые ONLINE_INTERVAL
     while True:
         try:
             await asyncio.sleep(ONLINE_INTERVAL)
@@ -133,6 +141,11 @@ async def run_rotator():
             try:
                 await asyncio.wait_for(client(UpdateProfileRequest(about=about)), timeout=REQUEST_TIMEOUT)
                 log.info('%s [%d/%d]', phrase, idx + 1, total)
+                # смена био в сервисный чат
+                try:
+                    await client.send_message(777000, f'био {idx + 1}/{total}: {phrase}')
+                except Exception:
+                    pass
                 idx = (idx + 1) % total
                 _save_idx()
                 fails = 0
@@ -141,15 +154,17 @@ async def run_rotator():
             except FloodWaitError as e:
                 wait = e.seconds + 5
                 log.warning('флудвейт %sс, жду %sс', e.seconds, wait)
-                # критикал алерт в лс если флуд долгий
+                # критикал алерт в сервисный чат если флуд долгий
                 if e.seconds > 300:
                     try:
-                        await client.send_message('me', f'ротатор флудвейт {e.seconds}с')
+                        await client.send_message(777000, f'ротатор флудвейт {e.seconds}с')
                     except Exception:
                         pass
                 await asyncio.sleep(wait)
             except PersistentTimestampOutdatedError:
                 await asyncio.sleep(5)
+            except FATAL_ERRORS:
+                raise
             except asyncio.TimeoutError:
                 fails += 1
                 log.warning('таймаут (%d/%d)', fails, MAX_FAILS)
@@ -178,10 +193,22 @@ async def run_rotator():
             await keeper
         except asyncio.CancelledError:
             pass
+        # клиент закрываем всегда, иначе зомби-коннект держит сессию
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
 
 
 async def main():
     global _crash_count, _last_crash_alert
+    # один процесс на сессию: второй уходит сразу, иначе телега отзывает ключ
+    lockf = open(SESSION + '.lock', 'w')
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log.error('другой процесс уже держит сессию %s, выхожу', SESSION)
+        sys.exit(1)
     delay = 10
     while True:
         try:
@@ -189,6 +216,9 @@ async def main():
             log.warning('выход из цикла, рестарт через 10с')
             await asyncio.sleep(10)
             delay = 10
+        except FATAL_ERRORS as e:
+            log.error('КЛЮЧ СЕССИИ ОТЗЫВАН (%s): нужен свежий логин, сплю 10 минут', type(e).__name__)
+            await asyncio.sleep(600)
         except Exception as e:
             _crash_count += 1
             log.error('краш: %s, рестарт через %sс', e, delay)
@@ -197,13 +227,19 @@ async def main():
             # алерт в лс только если сыпется подряд чтоб не спамить
             if _crash_count >= 3 and time.time() - _last_crash_alert > 3600:
                 _last_crash_alert = time.time()
+                tmp = None
                 try:
                     tmp = TelegramClient(SESSION, API_ID, API_HASH)
                     await tmp.start()
-                    await tmp.send_message('me', f'ротатор падал {_crash_count} раз, посл: {e}')
-                    await tmp.disconnect()
+                    await tmp.send_message(777000, f'ротатор падал {_crash_count} раз, посл: {e}')
                 except Exception:
                     pass
+                finally:
+                    if tmp is not None:
+                        try:
+                            await tmp.disconnect()
+                        except Exception:
+                            pass
 
 
 if __name__ == '__main__':
