@@ -11,6 +11,7 @@ from pathlib import Path
 
 from telethon import TelegramClient
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateStatusRequest
+from telethon.tl.functions.users import GetFullUserRequest
 from telethon.errors import (
     FloodWaitError, PersistentTimestampOutdatedError,
     AuthKeyDuplicatedError, AuthKeyUnregisteredError,
@@ -140,12 +141,20 @@ async def run_rotator():
             about = build_about(idx, total, phrase)
             try:
                 await asyncio.wait_for(client(UpdateProfileRequest(about=about)), timeout=REQUEST_TIMEOUT)
+                # верификация: телега иногда молча глотает апдейт, читаем био обратно
+                # about есть только в full_user, get_me() его не возвращает
+                ok = False
+                for _ in range(3):
+                    me = await client.get_me()
+                    full = await asyncio.wait_for(client(GetFullUserRequest(me)), timeout=REQUEST_TIMEOUT)
+                    if full.full_user.about == about:
+                        ok = True
+                        break
+                    await asyncio.sleep(3)
+                if not ok:
+                    log.warning('био не подтвердилось: %s [%d/%d]', phrase, idx + 1, total)
+                    raise RuntimeError('bio verify failed')
                 log.info('%s [%d/%d]', phrase, idx + 1, total)
-                # смена био в сервисный чат
-                try:
-                    await client.send_message(777000, f'био {idx + 1}/{total}: {phrase}')
-                except Exception:
-                    pass
                 idx = (idx + 1) % total
                 _save_idx()
                 fails = 0
